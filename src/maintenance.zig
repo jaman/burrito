@@ -73,35 +73,127 @@ fn print_install_dir(out: *Io.Writer, install_dir: []const u8) !void {
     try out.flush();
 }
 
-pub fn do_clean_old_versions(io: Io, install_prefix_path: []const u8, current_install_path: []const u8) !void {
-    std.log.debug("Going to clean up older versions of this application...", .{});
+const running_lock_name = "_running.lock";
+const removing_suffix = ".removing";
 
+pub fn hold_running_lock(io: Io, allocator: std.mem.Allocator, install_dir: []const u8) ?Io.File {
+    const lock_path = std.fs.path.join(allocator, &.{ install_dir, running_lock_name }) catch return null;
+    return Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .shared }) catch |err| {
+        logger.warn("Could not mark this install as running ({t}): {s}", .{ err, lock_path });
+        return null;
+    };
+}
+
+pub fn remove_versions_before_previous(io: Io, install_prefix_path: []const u8, current_install_path: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    const prefix_dir = try Io.Dir.openDirAbsolute(io, install_prefix_path, .{ .access_sub_paths = true, .iterate = true });
+    const older = older_installs(io, allocator, install_prefix_path, current_install_path) catch |err| {
+        logger.warn("Could not look for older versions in {s}: {t}", .{ install_prefix_path, err });
+        return;
+    };
 
-    const current_install = try install.load_install_from_path(io, allocator, current_install_path);
+    if (older.len < 2) return;
 
-    var itr = prefix_dir.iterate();
-    while (try itr.next(io)) |dir| {
-        if (dir.kind == .directory) {
-            const possible_app_path = try std.fs.path.join(allocator, &[_][]const u8{ install_prefix_path, dir.name });
-            const other_install = try install.load_install_from_path(io, allocator, possible_app_path);
+    std.mem.sort(install.Install, older, {}, newer_first);
+    for (older[1..]) |old_install| remove_unused_install(io, allocator, old_install);
+}
 
-            if (other_install == null) {
-                continue;
-            }
+fn older_installs(io: Io, allocator: std.mem.Allocator, install_prefix_path: []const u8, current_install_path: []const u8) ![]install.Install {
+    const current_install = (try install.load_install_from_path(io, allocator, current_install_path)) orelse
+        return try allocator.alloc(install.Install, 0);
 
-            if (!std.mem.eql(u8, current_install.?.metadata.app_name, other_install.?.metadata.app_name)) {
-                continue;
-            }
+    const prefix_dir = try Io.Dir.cwd().openDir(io, install_prefix_path, .{ .iterate = true });
+    defer prefix_dir.close(io);
 
-            if (std.SemanticVersion.order(current_install.?.version, other_install.?.version) == .gt) {
-                try Io.Dir.cwd().deleteTree(io, other_install.?.install_dir_path);
-                logger.log_stderr("Uninstalled older version (v{s})", .{other_install.?.metadata.app_version});
-            }
+    var older: std.ArrayList(install.Install) = .empty;
+    var entries = prefix_dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+
+        const entry_path = try std.fs.path.join(allocator, &.{ install_prefix_path, entry.name });
+
+        if (std.mem.endsWith(u8, entry.name, removing_suffix)) {
+            delete_install_dir(io, entry_path);
+            continue;
         }
+
+        if (std.mem.eql(u8, entry_path, current_install_path)) continue;
+
+        const other_install = (try install.load_install_from_path(io, allocator, entry_path)) orelse continue;
+        if (!std.mem.eql(u8, current_install.metadata.app_name, other_install.metadata.app_name)) continue;
+        if (version_order(current_install.version, other_install.version) != .gt) continue;
+
+        try older.append(allocator, other_install);
     }
+
+    return older.items;
+}
+
+fn remove_unused_install(io: Io, allocator: std.mem.Allocator, old_install: install.Install) void {
+    const version = old_install.metadata.app_version;
+
+    if (install_running(io, allocator, old_install.install_dir_path)) {
+        logger.log_stderr("Kept older version (v{s}): it is running", .{version});
+        return;
+    }
+
+    const removing_path = std.mem.concat(allocator, u8, &.{ old_install.install_dir_path, removing_suffix }) catch return;
+    Io.Dir.cwd().rename(old_install.install_dir_path, Io.Dir.cwd(), removing_path, io) catch |err| {
+        logger.log_stderr("Kept older version (v{s}): it could not be moved ({t})", .{ version, err });
+        return;
+    };
+
+    delete_install_dir(io, removing_path);
+    logger.log_stderr("Uninstalled older version (v{s})", .{version});
+}
+
+fn install_running(io: Io, allocator: std.mem.Allocator, install_dir: []const u8) bool {
+    const lock_path = std.fs.path.join(allocator, &.{ install_dir, running_lock_name }) catch return true;
+    const lock_file = Io.Dir.cwd().openFile(io, lock_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+        return err != error.FileNotFound;
+    };
+    lock_file.close(io);
+    return false;
+}
+
+fn delete_install_dir(io: Io, install_dir: []const u8) void {
+    Io.Dir.cwd().deleteTree(io, install_dir) catch |err| {
+        logger.warn("Could not delete {s}: {t}", .{ install_dir, err });
+    };
+}
+
+fn newer_first(_: void, lhs: install.Install, rhs: install.Install) bool {
+    return version_order(lhs.version, rhs.version) == .gt;
+}
+
+pub fn version_order(lhs: std.SemanticVersion, rhs: std.SemanticVersion) std.math.Order {
+    const order = std.SemanticVersion.order(lhs, rhs);
+    if (order != .eq) return order;
+    return build_order(lhs.build, rhs.build);
+}
+
+fn build_order(lhs: ?[]const u8, rhs: ?[]const u8) std.math.Order {
+    const left = lhs orelse return if (rhs == null) .eq else .lt;
+    const right = rhs orelse return .gt;
+
+    var left_parts = std.mem.splitScalar(u8, left, '.');
+    var right_parts = std.mem.splitScalar(u8, right, '.');
+    while (true) {
+        const left_part = left_parts.next() orelse return if (right_parts.next() == null) .eq else .lt;
+        const right_part = right_parts.next() orelse return .gt;
+        const order = identifier_order(left_part, right_part);
+        if (order != .eq) return order;
+    }
+}
+
+fn identifier_order(lhs: []const u8, rhs: []const u8) std.math.Order {
+    const left_number = std.fmt.parseUnsigned(u64, lhs, 10) catch null;
+    const right_number = std.fmt.parseUnsigned(u64, rhs, 10) catch null;
+
+    if (left_number != null and right_number != null) return std.math.order(left_number.?, right_number.?);
+    if (left_number != null) return .lt;
+    if (right_number != null) return .gt;
+    return std.mem.order(u8, lhs, rhs);
 }

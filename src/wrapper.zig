@@ -101,9 +101,11 @@ pub fn main(init: std.process.Init) !void {
         log.debug("Skipping archive unpacking, this machine already has the app installed!", .{});
     }
 
-    // Clean up older versions
+    const running_lock = maint.hold_running_lock(io, arena, install_dir);
+    defer if (running_lock) |lock_file| lock_file.close(io);
+
     const base_install_path = try get_base_install_dir(io, environ, arena);
-    try maint.do_clean_old_versions(io, base_install_path, install_dir);
+    maint.remove_versions_before_previous(io, base_install_path, install_dir);
 
     // Get Env
     var env_map = try std.process.Environ.createMap(init.minimal.environ, arena);
